@@ -1,15 +1,18 @@
 class Person {
-  final int id;
-  final String fullName;
-  final double? heightM;
+  final String id;
+  final String name;
 
-  Person({required this.id, required this.fullName, this.heightM});
+  Person({required this.id, required this.name});
 
   factory Person.fromMap(Map<String, Object?> map) {
     return Person(
-      id: map['id'] as int,
-      fullName: map['full_name'] as String,
-      heightM: (map['height_m'] as num?)?.toDouble(),
+      id: map['id'] as String,
+      name: map['name'] as String,
     );
   }
+
+  Map<String, Object?> toMap() => {
+    'id': id,
+    'name': name,
+  };
 }

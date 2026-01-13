@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart' as p;
 
@@ -8,57 +9,71 @@ class AppDb {
   Database? _db;
 
   Future<Database> get db async {
-    final existing = _db;
-    if (existing != null) return existing;
+    if (_db != null) return _db!;
+    try {
+      final dbPath = await getDatabasesPath();
+      final path = p.join(dbPath, 'asr_weight_tracker.db');
 
-    final dbPath = await getDatabasesPath();
-    final path = p.join(dbPath, 'asr_weight_tracker.db');
+      final database = await openDatabase(
+        path,
+        version: 3, // bumped due to schema changes (idx+name)
+        onConfigure: (db) async {
+          await db.execute('PRAGMA foreign_keys = ON;');
+        },
+        onCreate: (db, version) async {
+          await _createAll(db);
+          await _seed(db);
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          // DEV upgrade: drop & recreate (safe for now)
+          await db.execute('DROP TABLE IF EXISTS weight_entries;');
+          await db.execute('DROP TABLE IF EXISTS persons;');
+          await _createAll(db);
+          await _seed(db);
+        },
+      );
 
-    final database = await openDatabase(
-      path,
-      version: 1,
-      onConfigure: (db) async {
-        // IMPORTANT: enable foreign keys
-        await db.execute('PRAGMA foreign_keys = ON;');
-      },
-      onCreate: (db, version) async {
-        // Persons
-        await db.execute('''
-          CREATE TABLE persons (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            full_name TEXT NOT NULL UNIQUE,
-            height_m REAL
-          );
-        ''');
+      _db = database;
+      return database;
+    } catch (e) {
+      debugPrint('❌ Database error: $e');
+      rethrow;
+    }
 
-        // Measurements (1 per person per date) => overwrite using UNIQUE + ON CONFLICT REPLACE
-        await db.execute('''
-          CREATE TABLE measurements (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            person_id INTEGER NOT NULL,
-            date TEXT NOT NULL,
-            weight_kg REAL NOT NULL,
-            bmi REAL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (person_id) REFERENCES persons(id) ON DELETE CASCADE,
-            UNIQUE (person_id, date) ON CONFLICT REPLACE
-          );
-        ''');
+  }
 
-        // Seed some example persons (replace with your real DB names)
-        final seedNames = <String>[
-          'Arachchi K.A.K.N.K',
-          'Kumara T.K',
-          'Withana H.I',
-        ];
+  Future<void> _createAll(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS persons (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL
+      );
 
-        for (final n in seedNames) {
-          await db.insert('persons', {'full_name': n});
-        }
-      },
-    );
+    ''');
 
-    _db = database;
-    return database;
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS weight_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id TEXT NOT NULL,
+        date TEXT NOT NULL,
+        weight REAL NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY(person_id) REFERENCES persons(id) ON DELETE CASCADE,
+        UNIQUE(person_id, date) ON CONFLICT REPLACE
+      );
+    ''');
+  }
+
+    Future<void> _seed(Database db) async {
+    // Optional seed for testing
+    final seed = <Map<String, Object?>>[
+      {'id': '220039', 'name': 'Person 1'},
+      {'id': '220030', 'name': 'Person 2'},
+      {'id': '220031', 'name': 'Person 3'},
+    ];
+
+    for (final row in seed) {
+      await db.insert('persons', row, conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
   }
 }
