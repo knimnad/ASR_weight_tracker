@@ -54,16 +54,26 @@ class VoskAsrService {
       // partial
       final partial = parsed?['partial'];
       if (partial is String && partial.trim().isNotEmpty) {
-        _partialCtrl.add(partial);
+        _partialCtrl.add(_normalizeAsrText(partial));
         return;
       }
 
       // final text
       final text = parsed?['text'];
       if (text is String && text.trim().isNotEmpty) {
-        _finalCtrl.add(text.trim());
+        _finalCtrl.add(_normalizeAsrText(text));
       }
     });
+  }
+
+  String _normalizeAsrText(String s) {
+    var t = s.trim();
+
+    // Common Vosk misrecognition: "valued" -> "value"
+    // (keep word-boundary to avoid corrupting other words)
+    t = t.replaceAll(RegExp(r'\bvalued\b', caseSensitive: false), 'value');
+
+    return t;
   }
 
   Future<void> start() async {

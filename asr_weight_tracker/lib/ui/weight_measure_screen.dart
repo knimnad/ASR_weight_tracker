@@ -123,6 +123,9 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
 
   bool _settingAsrControllerText = false;
 
+  // What we show in the Live ASR text field (final+partial merged, trimmed)
+  String _displayBuffer = '';
+
   @override
   void initState() {
     super.initState();
@@ -314,21 +317,15 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       _resultsSub = _speechService!.onResult().listen((result) {
         if (!mounted) return;
 
-        // JSON from Vosk
         if (result.contains('"partial"')) {
           final text = _extractTextFromJson(result, 'partial');
 
-          var combined = [
-            _spokenBuffer.trim(),
-            text.trim(),
-          ].where((s) => s.isNotEmpty).join(' ');
-
-          // IMPORTANT: Trim buffer BEFORE updating display
+          var combined = _mergeFinalAndPartial(_spokenBuffer, text);
           combined = _maybeTrimToLastStartIfUnparsed(combined);
-          _spokenBuffer = combined; // Update buffer immediately
 
-          _updateParsedPreview(combined);
-          _scheduleAutoSaveFrom(combined);
+          _displayBuffer = combined;
+          _updateParsedPreview(_displayBuffer);
+          _scheduleAutoSaveFrom(_displayBuffer);
         } else if (result.contains('"text"')) {
           final text = _extractTextFromJson(result, 'text');
           if (text.trim().isEmpty) return;
@@ -338,10 +335,10 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
             text.trim(),
           ].where((s) => s.isNotEmpty).join(' ');
 
-          // IMPORTANT: Trim buffer BEFORE updating display
           _spokenBuffer = _maybeTrimToLastStartIfUnparsed(_spokenBuffer);
 
-          _updateParsedPreview(_spokenBuffer);
+          _displayBuffer = _spokenBuffer;
+          _updateParsedPreview(_displayBuffer);
 
           _autoSaveTimer?.cancel();
           _autoSaveCandidate = '';
@@ -432,7 +429,16 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     if (raw.isEmpty) return;
 
     final lower = raw.toLowerCase();
-    if (!((lower.contains('index') || lower.contains('id')) && lower.contains('value'))) {
+    final hasIdTrigger = (lower.contains('index') || lower.contains('id') || lower.contains('identity'));
+    final hasValueTrigger = (lower.contains('value') ||
+        lower.contains('kilo') ||
+        lower.contains('kilos') ||
+        lower.contains('killer') ||
+        lower.contains('where you') ||
+        lower.contains('well you') ||
+        lower.contains('valued'));
+
+    if (!(hasIdTrigger && hasValueTrigger)) {
       _autoSaveTimer?.cancel();
       _autoSaveCandidate = '';
       return;
@@ -484,7 +490,7 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       final looksLikeCommand =
           ((lower.contains('index') || lower.contains('id') || lower.contains('identity')) && 
            (lower.contains('value') || lower.contains('kilo') || lower.contains('kilos') || 
-            lower.contains('killer') || lower.contains('where you') || lower.contains('well you')));
+            lower.contains('killer') || lower.contains('where you') || lower.contains('valued')|| lower.contains('well you')));
       if (looksLikeCommand && mounted) {
         setState(() {
           _feedback =
@@ -626,21 +632,20 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     final s = raw.trim();
     if (s.isEmpty) return '';
 
-    // If parse already possible, don't trim.
-    final pairs = _cmdParser.parsePairs(s);
-    if (pairs.isNotEmpty) return s;
-
-    // If user says "index"/"id"/"identity" again, treat as restart.
+    // If user says "index"/"id"/"identity" again, ALWAYS treat as restart (even if parseable).
     final lower = s.toLowerCase();
     final re = RegExp(r'\b(index|id|identity)\b');
     final matches = re.allMatches(lower).toList(growable: false);
-    if (matches.length < 2) return s;
+    if (matches.length >= 2) {
+      final last = matches.last.start;
+      if (last > 0 && last < s.length) return s.substring(last).trim();
+    }
 
-    final last = matches.last.start;
-    if (last <= 0 || last >= s.length) return s;
-    
-    // Return trimmed string (caller will update buffer)
-    return s.substring(last).trim();
+    // Otherwise keep current behavior: if parse already possible, don't trim.
+    final pairs = _cmdParser.parsePairs(s);
+    if (pairs.isNotEmpty) return s;
+
+    return s;
   }
 
   // ADD: missing helper used by _updateParsedPreview/_processPairsFromText
@@ -794,7 +799,7 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
               decoration: const InputDecoration(
                 border: OutlineInputBorder(),
                 labelText: 'Parsed command',
-                hintText: 'Index <id> value <weight>',
+                hintText: 'Index <id> value <weight> (e.g., value hundred)',
               ),
             ),
 
@@ -833,5 +838,23 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
         ),
       ),
     );
+  }
+
+  String _collapseSpaces(String s) => s.trim().replaceAll(RegExp(r'\s+'), ' ');
+
+  // Avoid duplicating text when partial already includes the finalized buffer.
+  String _mergeFinalAndPartial(String finalBuf, String partial) {
+    final f = _collapseSpaces(finalBuf);
+    final p = _collapseSpaces(partial);
+    if (p.isEmpty) return f;
+    if (f.isEmpty) return p;
+
+    final fLower = f.toLowerCase();
+    final pLower = p.toLowerCase();
+
+    // If partial already starts with finalized text, use partial (no duplication).
+    if (pLower.startsWith(fLower)) return p;
+
+    return '$f $p';
   }
 }

@@ -9,40 +9,42 @@ class IdValuePair {
 
 class ParseFailure {
   final String? id;
-  final String reason; // "invalid_id", "invalid_value", or "out_of_range"
+  final String reason; // "invalid_id", "invalid_value"
   ParseFailure({this.id, required this.reason});
 }
 
 class CommandParser {
   final NumberParser _num = NumberParser();
 
-  /// Supports multiple pairs in one speech:
-  /// "Index two two zero zero three nine value seventy five point five
-  ///  ID A B 220 value 81.5"
-  /// Also normalizes:
-  /// - "where you" → "value"
-  /// - "kilo" → "value"
-  /// - "identity" → "id"
-  List<IdValuePair> parsePairs(String raw) {
+  String _normalizeCommandText(String raw) {
     var text = normalizeText(raw);
 
-    // Multi-word normalization (MUST happen before single-word replacements)
-    text = text.replaceAll(RegExp(r'\bwhere\s+you\b'), 'value');
+    // Multi-word aliases -> MUST be first
+    text = text
+        .replaceAll(RegExp(r'\bwhere\s+you\b'), 'value')
+        .replaceAll(RegExp(r'\bwell\s+you\b'), 'value');
 
-    // Single-word normalizations
+    // Single-word aliases
     text = text
         .replaceAll(RegExp(r'\bkilo\b'), 'value')
+        .replaceAll(RegExp(r'\bvalued\b'), 'value')
+        .replaceAll(RegExp(r'\bkilos\b'), 'value')
+        .replaceAll(RegExp(r'\bkiller\b'), 'value')
         .replaceAll(RegExp(r'\bidentity\b'), 'id')
         .replaceAll(RegExp(r'\bindex\b'), 'id');
 
-    // Split by each "id"
+    return text;
+  }
+
+  List<IdValuePair> parsePairs(String raw) {
+    final text = _normalizeCommandText(raw);
+
     final parts = text.split(RegExp(r'\bid\b')).map((e) => e.trim()).toList();
     final out = <IdValuePair>[];
 
     for (final part in parts) {
       if (part.isEmpty) continue;
 
-      // require "value"
       final m = RegExp(r'^(.*?)\bvalue\b(.*)$').firstMatch(part);
       if (m == null) continue;
 
@@ -60,19 +62,8 @@ class CommandParser {
     return out;
   }
 
-  /// Returns failures when ID is valid but value parsing fails.
-  /// Used to show red "Invalid value" feedback.
   List<ParseFailure> parseFailures(String raw) {
-    var text = normalizeText(raw);
-
-    text = text.replaceAll(RegExp(r'\bwhere\s+you\b'), 'value');
-    text = text.replaceAll(RegExp(r'\bwell\s+you\b'), 'value');
-    text = text
-        .replaceAll(RegExp(r'\bkilo\b'), 'value')
-        .replaceAll(RegExp(r'\bkilos\b'), 'value')
-        .replaceAll(RegExp(r'\bkiller\b'), 'value')
-        .replaceAll(RegExp(r'\bidentity\b'), 'id')
-        .replaceAll(RegExp(r'\bindex\b'), 'id');
+    final text = _normalizeCommandText(raw);
 
     final parts = text.split(RegExp(r'\bid\b')).map((e) => e.trim()).toList();
     final failures = <ParseFailure>[];
@@ -89,12 +80,9 @@ class CommandParser {
       final id = _num.parseId(idPart);
       final value = _num.parseWeightValue(valuePart);
 
-      // Report failure when ID cannot be parsed
       if (id == null && idPart.isNotEmpty) {
         failures.add(ParseFailure(id: null, reason: 'invalid_id'));
-      }
-      // Report failure when ID is valid but value is not
-      else if (id != null && value == null && valuePart.isNotEmpty) {
+      } else if (id != null && value == null && valuePart.isNotEmpty) {
         failures.add(ParseFailure(id: id, reason: 'invalid_value'));
       }
     }

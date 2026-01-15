@@ -216,6 +216,37 @@ class NumberParser {
     int i = start;
     if (i >= tokens.length) return null;
 
+    // NEW: support "hundred" / "a hundred" (common ASR output)
+    // "hundred" -> 100
+    // "a hundred" -> 100
+    // "hundred five" -> 105
+    if (tokens[i] == 'hundred') {
+      var total = 100;
+      var end = i;
+
+      if (end + 1 < tokens.length) {
+        final rem = _parse0to99From(tokens, end + 1);
+        if (rem != null) {
+          total += rem.value;
+          end = rem.endIndex;
+        }
+      }
+      return _ParsedInt(total, end);
+    }
+    if (tokens[i] == 'a' && i + 1 < tokens.length && tokens[i + 1] == 'hundred') {
+      var total = 100;
+      var end = i + 1;
+
+      if (end + 1 < tokens.length) {
+        final rem = _parse0to99From(tokens, end + 1);
+        if (rem != null) {
+          total += rem.value;
+          end = rem.endIndex;
+        }
+      }
+      return _ParsedInt(total, end);
+    }
+
     int? first = _wordToNumber(tokens[i]);
     if (first == null) return null;
 
