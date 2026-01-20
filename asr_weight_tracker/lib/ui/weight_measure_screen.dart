@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:vosk_flutter/vosk_flutter.dart';
-import 'package:shared_preferences/shared_preferences.dart'; // NOTE: ensure `shared_preferences` is in pubspec.yaml + run `flutter pub get`
 
 import '../asr/command_parser.dart';
 import '../asr/number_parser.dart';
@@ -12,8 +13,7 @@ import '../asr/vosk_model_loader.dart';
 import '../data/person_repo.dart';
 import '../data/weight_repo.dart';
 import '../models/person.dart';
-// Manual UI imports kept (disabled section uses them when enabled)AC
-// import '../widgets/person_dropdown.dart';
+import 'persons_screen.dart';
 
 class WeightMeasureScreen extends StatefulWidget {
   const WeightMeasureScreen({super.key});
@@ -24,10 +24,10 @@ class WeightMeasureScreen extends StatefulWidget {
 
 /// One row in today's table (latest per Index)
 class _TodaySaveRow {
-  final String rawNumber; // <- show "raw" display
+  final String rawNumber;
   final String index;
   final String name;
-  final double number; // weight (for persistence/logic)
+  final double number;
   final DateTime updatedAt;
 
   const _TodaySaveRow({
@@ -39,55 +39,51 @@ class _TodaySaveRow {
   });
 }
 
-class _TodaySavesTable extends StatelessWidget {
-  const _TodaySavesTable({required this.rows});
+class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
+  // -----------------------------
+  // THEME (same as Home)
+  // -----------------------------
+  static const _headerGradient = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: [
+      Color(0xFF18D4D0), // teal
+      Color(0xFF54B65A), // green
+    ],
+  );
 
-  final List<_TodaySaveRow> rows;
-
-  @override
-  Widget build(BuildContext context) {
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: DataTable(
-        columns: const [
-          DataColumn(label: Text('#')),
-          DataColumn(label: Text('Index')),
-          DataColumn(label: Text('Name')),
-          DataColumn(label: Text('Weight')),
+  Widget _glassCard({required Widget child, EdgeInsets? padding}) {
+    return Container(
+      width: double.infinity,
+      padding: padding ?? const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withOpacity(0.06),
+            blurRadius: 18,
+            offset: const Offset(0, 10),
+          ),
         ],
-        rows: rows.asMap().entries.map((entry) {
-          final rowNum = entry.key + 1;
-          final r = entry.value;
-          return DataRow(
-            cells: [
-              DataCell(Text(rowNum.toString())),
-              DataCell(Text(r.index)),
-              DataCell(Text(r.name.isEmpty ? '-' : r.name)),
-              DataCell(Text(r.rawNumber)),
-            ],
-          );
-        }).toList(growable: false),
       ),
+      child: child,
     );
   }
-}
 
-class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
-  // ✅ Manual entry kept for future reference, but NOT used in UI anymore.
-  // static const bool _showManualEntry = false;
-
+  // -----------------------------
+  // DATA / REPOS
+  // -----------------------------
   final _personRepo = PersonRepo();
   final _weightRepo = WeightRepo();
   final _numParser = NumberParser();
   final _cmdParser = CommandParser();
 
   List<Person> _persons = [];
+  bool _loading = true;
 
-  // Replace single controller with two blocks:
   final _asrRawTextController = TextEditingController();
   final _asrParsedTextController = TextEditingController();
-
-  bool _loading = true;
 
   String _feedback = '';
   bool _feedbackOk = false;
@@ -106,33 +102,56 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
   bool _extractingModel = false;
   bool _initVoskInProgress = false;
 
-  // We keep one speech buffer so user can speak in chunks
+  // speech buffers
   String _spokenBuffer = '';
+  String _displayBuffer = '';
 
-  // Debounce autosave (so it doesn't save too early)
+  // autosave debounce
   Timer? _autoSaveTimer;
   String _autoSaveCandidate = '';
 
-  // Dedup pairs already saved (prevents saving same pair repeatedly)
+  // dedupe same pair
   final Set<String> _processedPairs = <String>{};
 
-  // Today table storage (one row per index)
+  // today table storage
   final Map<String, _TodaySaveRow> _todayByIndex = <String, _TodaySaveRow>{};
   final List<String> _todayOrder = <String>[];
   DateTime? _todayKey;
 
   bool _settingAsrControllerText = false;
 
-  // What we show in the Live ASR text field (final+partial merged, trimmed)
-  String _displayBuffer = '';
+  // -----------------------------
+  // LISTENING TIMER (screen 2)
+  // -----------------------------
+  Timer? _listenTimer;
+  int _listenSeconds = 0;
+
+  String get _timeText {
+    final m = (_listenSeconds ~/ 60).toString().padLeft(2, '0');
+    final s = (_listenSeconds % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  void _startTimer() {
+    _listenTimer?.cancel();
+    _listenSeconds = 0;
+    _listenTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() => _listenSeconds++);
+    });
+  }
+
+  void _stopTimer() {
+    _listenTimer?.cancel();
+    _listenTimer = null;
+  }
 
   @override
   void initState() {
     super.initState();
     _loadPersons();
     _initVosk();
-    // ignore: unawaited_futures
-    _loadTodayTableFromPrefs(); // was: unawaited(...)
+    _loadTodayTableFromPrefs();
   }
 
   Future<void> _loadPersons() async {
@@ -142,12 +161,16 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       _persons = persons;
       _loading = false;
     });
-    // refresh names in restored table after persons are available
     _refreshTodayNamesFromPersons();
   }
 
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
   // -----------------------------
-  // TODAY TABLE PERSISTENCE (whole day)
+  // TODAY TABLE PERSISTENCE
   // -----------------------------
   String _dayKey(DateTime d) =>
       '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
@@ -175,10 +198,8 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
         final rawNumber = (e['rawNumber'] as String?) ?? '';
         final number = (e['number'] is num) ? (e['number'] as num).toDouble() : null;
         final updatedAt = DateTime.tryParse((e['updatedAt'] as String?) ?? '');
-
         if (number == null || updatedAt == null) continue;
 
-        // name may be refreshed after persons load
         final name = (e['name'] as String?) ?? '';
 
         byIndex[index] = _TodaySaveRow(
@@ -204,9 +225,7 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       });
 
       _refreshTodayNamesFromPersons();
-    } catch (_) {
-      // ignore corrupt cache
-    }
+    } catch (_) {}
   }
 
   Future<void> _persistTodayTableToPrefs() async {
@@ -243,6 +262,7 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_todayPrefsKey(today));
+    _snack('Cleared today records');
   }
 
   void _refreshTodayNamesFromPersons() {
@@ -275,8 +295,7 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
         ..addAll(updated);
     });
 
-    // ignore: unawaited_futures
-    _persistTodayTableToPrefs(); // was: unawaited(...)
+    _persistTodayTableToPrefs();
   }
 
   // -----------------------------
@@ -301,8 +320,8 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       setState(() => _extractingModel = true);
 
       final modelPath = await VoskModelLoader.ensureExtracted(
-        assetZipPath: 'assets/vosk/vosk-model-small-en-in-0.4.zip',
-        modelFolderName: 'vosk-model-small-en-in-0.4',
+        assetZipPath: 'assets/vosk/vosk-model-small-en-us-0.15.zip',
+        modelFolderName: 'vosk-model-small-en-us-0.15',
       );
 
       _model = await _vosk.createModel(modelPath);
@@ -367,14 +386,15 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
   String _extractTextFromJson(String jsonStr, String key) {
     try {
       final m = json.decode(jsonStr);
-      if (m is Map && m[key] is String) {
-        return m[key] as String;
-      }
+      if (m is Map && m[key] is String) return m[key] as String;
     } catch (_) {}
     return '';
   }
 
-  Future<void> _toggleListening() async {
+  // -----------------------------
+  // START / STOP LISTENING
+  // -----------------------------
+  Future<void> _startListening() async {
     if (!_asrReady || _speechService == null) {
       setState(() {
         _feedback = 'ASR is not ready yet';
@@ -383,46 +403,39 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       return;
     }
 
+    _autoSaveTimer?.cancel();
+    _autoSaveCandidate = '';
+
+    setState(() {
+      _feedback = '';
+      _feedbackOk = false;
+
+      _spokenBuffer = '';
+      _processedPairs.clear();
+
+      _asrRawTextController.clear();
+      _asrParsedTextController.clear();
+
+      _listening = true;
+    });
+
+    _startTimer();
+    await _speechService!.start();
+  }
+
+  Future<void> _stopListening() async {
     try {
-      if (_listening) {
-        await _speechService!.stop();
-        if (!mounted) return;
-        setState(() => _listening = false);
-      } else {
-        _autoSaveTimer?.cancel();
-        _autoSaveCandidate = '';
+      await _speechService?.stop();
+    } catch (_) {}
 
-        setState(() {
-          _feedback = '';
-          _feedbackOk = false;
+    _stopTimer();
 
-          _spokenBuffer = '';
-          _processedPairs.clear();
-
-          // IMPORTANT: do NOT clear today table here anymore.
-          // _todayByIndex.clear();
-          // _todayOrder.clear();
-          // _todayKey = null;
-
-          _asrRawTextController.clear();
-          _asrParsedTextController.clear();
-        });
-
-        await _speechService!.start();
-        if (!mounted) return;
-        setState(() => _listening = true);
-      }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _feedback = 'ASR start/stop failed: $e';
-        _feedbackOk = false;
-      });
-    }
+    if (!mounted) return;
+    setState(() => _listening = false);
   }
 
   // -----------------------------
-  // AUTOSAVE LOGIC (from partial)
+  // AUTOSAVE + SAVE
   // -----------------------------
   void _scheduleAutoSaveFrom(String candidate) {
     final raw = candidate.trim();
@@ -457,16 +470,12 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     });
   }
 
-  // -----------------------------
-  // MAIN SAVE: MULTI-PAIR SUPPORT
-  // -----------------------------
   Future<void> _processPairsFromText(String rawText) async {
     final raw = rawText.trim();
     if (raw.isEmpty) return;
 
     final pairs = _cmdParser.parsePairs(raw);
-    
-    // Check for parse failures (ID invalid or value invalid)
+
     if (pairs.isEmpty) {
       final failures = _cmdParser.parseFailures(raw);
       if (failures.isNotEmpty && mounted) {
@@ -487,14 +496,18 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       }
 
       final lower = raw.toLowerCase();
-      final looksLikeCommand =
-          ((lower.contains('index') || lower.contains('id') || lower.contains('identity')) && 
-           (lower.contains('value') || lower.contains('kilo') || lower.contains('kilos') || 
-            lower.contains('killer') || lower.contains('where you') || lower.contains('valued')|| lower.contains('well you')));
+      final looksLikeCommand = ((lower.contains('index') || lower.contains('id') || lower.contains('identity')) &&
+          (lower.contains('value') ||
+              lower.contains('kilo') ||
+              lower.contains('kilos') ||
+              lower.contains('killer') ||
+              lower.contains('where you') ||
+              lower.contains('valued') ||
+              lower.contains('well you')));
+
       if (looksLikeCommand && mounted) {
         setState(() {
-          _feedback =
-              'Invalid command. Say: "Index <id> value <weight>" (supports multiple pairs).';
+          _feedback = 'Invalid command. Say: "Index <id> value <weight>"';
           _feedbackOk = false;
         });
       }
@@ -521,7 +534,7 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
         _upsertTodayRow(index: p.id, value: p.value);
 
         setState(() {
-          _feedback = 'Saved: Index ${p.id} = ${p.value.toStringAsFixed(1)}';
+          _feedback = 'Saved: Index ${p.id} = ${p.value.toStringAsFixed(1)} kg';
           _feedbackOk = true;
         });
       } catch (e) {
@@ -532,7 +545,6 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     if (!mounted) return;
 
     if (savedAny) {
-      // Clear so next command is clean
       setState(() => _spokenBuffer = '');
       _setControllerText(_asrRawTextController, '');
       _setControllerText(_asrParsedTextController, '');
@@ -547,9 +559,6 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     }
   }
 
-  // -----------------------------
-  // TODAY TABLE: overwrite by Index
-  // -----------------------------
   void _upsertTodayRow({required String index, required double value}) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
@@ -573,6 +582,7 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       updatedAt: now,
     );
 
+    // newest on TOP
     _todayOrder.remove(index);
     _todayOrder.insert(0, index);
 
@@ -585,11 +595,12 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       _todayOrder.removeRange(maxRows, _todayOrder.length);
     }
 
-    // ignore: unawaited_futures
-    _persistTodayTableToPrefs(); // was: unawaited(...)
+    _persistTodayTableToPrefs();
   }
 
-  // Display-only: once "index"/"id"/"identity" appears, hide everything before it.
+  // -----------------------------
+  // REAL-TIME DISPLAY HELPERS
+  // -----------------------------
   String _trimDisplayToFirstIndexOrId(String raw) {
     final s = raw.trim();
     if (s.isEmpty) return '';
@@ -602,15 +613,9 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     return s.substring(start).trim();
   }
 
-  // -----------------------------
-  // REAL-TIME PARSED DISPLAY
-  // -----------------------------
   void _updateParsedPreview(String raw) {
     final rawTrim = raw.trim();
-
-    // Only affects what user sees in the "Live speech-to-text" block
     final displayRaw = _trimDisplayToFirstIndexOrId(rawTrim);
-
     final parsed = _tryBuildParsedCommand(rawTrim);
 
     _setControllerText(_asrRawTextController, displayRaw);
@@ -621,18 +626,15 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     }
   }
 
-  // FIX: missing (was underlined)
   String _toRawNumberString(double v) {
     final s = v.toStringAsFixed(3);
     return s.replaceFirst(RegExp(r'\.?0+$'), '');
   }
 
-  // FIX: missing (was underlined)
   String _maybeTrimToLastStartIfUnparsed(String raw) {
     final s = raw.trim();
     if (s.isEmpty) return '';
 
-    // If user says "index"/"id"/"identity" again, ALWAYS treat as restart (even if parseable).
     final lower = s.toLowerCase();
     final re = RegExp(r'\b(index|id|identity)\b');
     final matches = re.allMatches(lower).toList(growable: false);
@@ -641,14 +643,12 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
       if (last > 0 && last < s.length) return s.substring(last).trim();
     }
 
-    // Otherwise keep current behavior: if parse already possible, don't trim.
     final pairs = _cmdParser.parsePairs(s);
     if (pairs.isNotEmpty) return s;
 
     return s;
   }
 
-  // ADD: missing helper used by _updateParsedPreview/_processPairsFromText
   void _setControllerText(TextEditingController c, String text) {
     final t = text.trim();
     if (c.text == t) return;
@@ -658,7 +658,6 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     _settingAsrControllerText = false;
   }
 
-  // ADD: missing helper used by _updateParsedPreview
   String _tryBuildParsedCommand(String raw) {
     final s = raw.trim();
     if (s.isEmpty) return '';
@@ -690,7 +689,6 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     return 'Index $id value ${value.toStringAsFixed(1)}';
   }
 
-  // ADD: missing helper used by _initVosk()
   Future<void> _disposeVoskAsync() async {
     await _resultsSub?.cancel();
     _resultsSub = null;
@@ -717,144 +715,474 @@ class _WeightMeasureScreenState extends State<WeightMeasureScreen> {
     _listening = false;
   }
 
-  // ADD: required override (your current file ends before this)
   @override
   void dispose() {
     _autoSaveTimer?.cancel();
-    // ignore: unawaited_futures
+    _stopTimer();
     _disposeVoskAsync();
     _asrRawTextController.dispose();
     _asrParsedTextController.dispose();
     super.dispose();
   }
 
-  // ADD: required override (your current file ends before this)
+  // -----------------------------
+  // UI
+  // -----------------------------
   @override
   Widget build(BuildContext context) {
-    if (_loading) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
-    }
-
-    final ok = _feedbackOk;
+    if (_loading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
 
     return Scaffold(
+      backgroundColor: const Color(0xFFF3F5F7),
+      extendBodyBehindAppBar: true,
       appBar: AppBar(
-        title: const Text('Weight Measure'),
+        elevation: 0,
+        backgroundColor: Colors.transparent,
+        foregroundColor: Colors.black,
+        title: const Text('Weight Measure', style: TextStyle(fontWeight: FontWeight.w900)),
         actions: [
           IconButton(
-            tooltip: 'Clear today table',
+            tooltip: 'Clear today',
             onPressed: _clearTodayTable,
             icon: const Icon(Icons.delete_outline),
           ),
+          IconButton(
+            tooltip: 'Persons',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const PersonsScreen()),
+            ),
+            icon: const Icon(Icons.people_outline),
+          ),
         ],
       ),
-      body: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Text('ASR (Vosk)', style: TextStyle(fontWeight: FontWeight.w800)),
-            const SizedBox(height: 8),
-
-            if (_extractingModel) ...[
-              const Text('Preparing model… (first time only)'),
-              const SizedBox(height: 8),
-              const LinearProgressIndicator(),
-              const SizedBox(height: 12),
-            ],
-
-            Row(
-              children: [
-                Expanded(
-                  child: ElevatedButton.icon(
-                    onPressed: (_asrReady && !_extractingModel) ? _toggleListening : null,
-                    icon: Icon(_listening ? Icons.stop : Icons.mic),
-                    label: Text(_listening ? 'Stop Listening' : 'Start Listening'),
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 8),
-
-            TextField(
-              controller: _asrRawTextController,
-              readOnly: true,
-              minLines: 2,
-              maxLines: 3,
-              decoration: const InputDecoration(
-                border: OutlineInputBorder(),
-                labelText: 'Live speech-to-text',
-                hintText: 'Listening…',
-              ),
-            ),
-
-            const SizedBox(height: 8),
-
-            TextField(
-              controller: _asrParsedTextController,
-              readOnly: true,
-              minLines: 1,
-              maxLines: 2,
-              decoration: const InputDecoration(
-                border: OutlineInputBorder(),
-                labelText: 'Parsed command',
-                hintText: 'Index <id> value <weight> (e.g., value hundred)',
-              ),
-            ),
-
-            const SizedBox(height: 16),
-
-            if (_feedback.isNotEmpty)
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: ok ? Colors.green : Colors.red),
-                ),
-                child: Text(
-                  _feedback,
-                  style: TextStyle(
-                    fontWeight: FontWeight.w800,
-                    color: ok ? Colors.green : Colors.red,
-                  ),
-                ),
-              ),
-
-            // Table moved to bottom with Expanded so it scrolls independently
-            if (_todayOrder.isNotEmpty) ...[
-              const SizedBox(height: 16),
-              const Text('Today saves', style: TextStyle(fontWeight: FontWeight.w800)),
-              const SizedBox(height: 6),
-              Expanded(
-                child: SingleChildScrollView(
-                  child: _TodaySavesTable(
-                    rows: _todayOrder.map((id) => _todayByIndex[id]!).toList(growable: false),
-                  ),
-                ),
-              ),
-            ],
-          ],
-        ),
+      body: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 260),
+        child: _listening ? _buildListeningScreen() : _buildReadyScreen(),
       ),
     );
   }
 
+  // ---------- Screen 1 (Ready) ----------
+  Widget _buildReadyScreen() {
+    final canTapMic = (_asrReady && !_extractingModel);
+
+    return Column(
+      key: const ValueKey('ready'),
+      children: [
+        ClipRRect(
+          borderRadius: const BorderRadius.only(
+            bottomLeft: Radius.circular(28),
+            bottomRight: Radius.circular(28),
+          ),
+          child: Container(
+            width: double.infinity,
+            padding: EdgeInsets.fromLTRB(
+              18,
+              MediaQuery.of(context).padding.top + 76,
+              18,
+              18,
+            ),
+            decoration: const BoxDecoration(gradient: _headerGradient),
+            child: Column(
+              children: [
+                const SizedBox(height: 10),
+
+                // ✅ BIG MIC is the START button
+                Material(
+                  color: Colors.transparent,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(999),
+                    onTap: canTapMic ? _startListening : null,
+                    child: Ink(
+                      width: 180,
+                      height: 180,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Colors.white.withOpacity(canTapMic ? 0.18 : 0.10),
+                      ),
+                      child: Center(
+                        child: Container(
+                          width: 140,
+                          height: 140,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            gradient: _headerGradient,
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withOpacity(0.12),
+                                blurRadius: 18,
+                                offset: const Offset(0, 10),
+                              ),
+                            ],
+                          ),
+                          child: Icon(
+                            Icons.mic,
+                            color: Colors.white,
+                            size: 56,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 16),
+
+                Text(
+                  _extractingModel
+                      ? 'Preparing ASR model…'
+                      : (_asrReady ? 'Ready to record' : 'Initializing ASR…'),
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w900,
+                      ),
+                ),
+
+                const SizedBox(height: 8),
+                Text(
+                  _extractingModel
+                      ? 'Please wait… first time only'
+                      : 'Tap the mic button to start recording',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                        color: Colors.white.withOpacity(0.92),
+                        fontWeight: FontWeight.w600,
+                      ),
+                ),
+
+                if (_extractingModel) ...[
+                  const SizedBox(height: 14),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(99),
+                    child: const LinearProgressIndicator(minHeight: 8),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(18, 18, 18, 18),
+            child: Column(
+              children: [
+                _glassCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: const [
+                      Text('Voice Tips', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16)),
+                      SizedBox(height: 10),
+                      _BulletTip('Say: index then value (example: "index 12 value 55")'),
+                      _BulletTip('Speak clearly and keep phone close'),
+                      _BulletTip('If wrong, repeat again with a small pause'),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // ---------- Screen 2 (Listening) ----------
+  Widget _buildListeningScreen() {
+    final ok = _feedbackOk;
+
+    return Column(
+      key: const ValueKey('listening'),
+      children: [
+        ClipRRect(
+          borderRadius: const BorderRadius.only(
+            bottomLeft: Radius.circular(28),
+            bottomRight: Radius.circular(28),
+          ),
+          child: Container(
+            width: double.infinity,
+            padding: EdgeInsets.fromLTRB(
+              18,
+              MediaQuery.of(context).padding.top + 70,
+              18,
+              18,
+            ),
+            decoration: const BoxDecoration(gradient: _headerGradient),
+            child: Column(
+              children: [
+                Text(
+                  _timeText,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 46,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _extractingModel ? 'Preparing model...' : 'Listening…',
+                  style: TextStyle(
+                    color: Colors.white.withOpacity(0.92),
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 10),
+
+                // ✅ Proper sine waves
+                SizedBox(
+                  height: 90,
+                  width: double.infinity,
+                  child: CustomPaint(
+                    painter: _WavePainter(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+
+        Expanded(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(18, 18, 18, 90),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _glassCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Live speech-to-text',
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w900,
+                              color: const Color(0xFF18D4D0),
+                            ),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        _asrRawTextController.text.isEmpty ? 'Listening…' : _asrRawTextController.text,
+                        style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: const Color(0xFF2B2B2B),
+                            ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                const SizedBox(height: 12),
+
+                _glassCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Parsed command',
+                        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w900,
+                              color: const Color(0xFF54B65A),
+                            ),
+                      ),
+                      const SizedBox(height: 10),
+                      Text(
+                        _asrParsedTextController.text.isEmpty
+                            ? 'Say: "index 12 value 55"'
+                            : _asrParsedTextController.text,
+                        style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                              fontWeight: FontWeight.w900,
+                              color: Colors.black.withOpacity(0.75),
+                            ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                const SizedBox(height: 12),
+
+                if (_feedback.isNotEmpty)
+                  _glassCard(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          ok ? Icons.check_circle : Icons.error,
+                          color: ok ? const Color(0xFF54B65A) : Colors.red,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            _feedback,
+                            style: Theme.of(context).textTheme.bodyLarge?.copyWith(
+                                  fontWeight: FontWeight.w900,
+                                  color: ok ? const Color(0xFF54B65A) : Colors.red,
+                                ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                const SizedBox(height: 16),
+
+                Text(
+                  'Today Records',
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                        fontWeight: FontWeight.w900,
+                        color: const Color(0xFF2B2B2B),
+                      ),
+                ),
+                const SizedBox(height: 10),
+
+                if (_todayOrder.isEmpty)
+                  _glassCard(
+                    child: Text(
+                      'No records yet today.',
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            color: Colors.black.withOpacity(0.55),
+                          ),
+                    ),
+                  )
+                else
+                  ..._todayOrder.map((id) {
+                    final r = _todayByIndex[id]!;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: _glassCard(
+                        padding: const EdgeInsets.all(14),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Index ${r.index}\n${r.rawNumber} kg',
+                                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                      fontWeight: FontWeight.w900,
+                                    ),
+                              ),
+                            ),
+                            Text(
+                              r.name.isEmpty ? '-' : r.name,
+                              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                                    fontWeight: FontWeight.w800,
+                                    color: Colors.black.withOpacity(0.60),
+                                  ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }).toList(),
+              ],
+            ),
+          ),
+        ),
+
+        SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 10, 18, 18),
+            child: SizedBox(
+              height: 58,
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: _stopListening,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF54B65A),
+                  foregroundColor: Colors.white,
+                  elevation: 0,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+                ),
+                child: const Text(
+                  'Stop Listening',
+                  style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // -----------------------------
+  // MERGE FINAL + PARTIAL
+  // -----------------------------
   String _collapseSpaces(String s) => s.trim().replaceAll(RegExp(r'\s+'), ' ');
 
-  // Avoid duplicating text when partial already includes the finalized buffer.
   String _mergeFinalAndPartial(String finalBuf, String partial) {
     final f = _collapseSpaces(finalBuf);
     final p = _collapseSpaces(partial);
     if (p.isEmpty) return f;
     if (f.isEmpty) return p;
-
-    final fLower = f.toLowerCase();
-    final pLower = p.toLowerCase();
-
-    // If partial already starts with finalized text, use partial (no duplication).
-    if (pLower.startsWith(fLower)) return p;
-
+    if (p.toLowerCase().startsWith(f.toLowerCase())) return p;
     return '$f $p';
   }
+}
+
+// -----------------------------
+// SMALL UI HELPERS
+// -----------------------------
+class _BulletTip extends StatelessWidget {
+  final String text;
+  const _BulletTip(this.text);
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Padding(
+            padding: EdgeInsets.only(top: 4),
+            child: Icon(Icons.check_circle, size: 18, color: Color(0xFF54B65A)),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              text,
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                    color: Colors.black.withOpacity(0.70),
+                  ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ✅ Proper sine-wave painter (fixed)
+class _WavePainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final mid = size.height / 2;
+
+    final p1 = Paint()
+      ..color = Colors.white.withOpacity(0.25)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3;
+
+    final p2 = Paint()
+      ..color = Colors.white.withOpacity(0.14)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2;
+
+    final path1 = Path()..moveTo(0, mid);
+    final path2 = Path()..moveTo(0, mid);
+
+    for (double x = 0; x <= size.width; x += 6) {
+      final y1 = mid + 18 * math.sin(x / 22);
+      final y2 = mid + 12 * math.cos(x / 18);
+      path1.lineTo(x, y1);
+      path2.lineTo(x, y2);
+    }
+
+    canvas.drawPath(path2, p2);
+    canvas.drawPath(path1, p1);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
